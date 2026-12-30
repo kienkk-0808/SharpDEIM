@@ -16,8 +16,11 @@ import time
 from typing import Dict, List, Tuple
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from datasets import CocoDetectionDataset, SyntheticSmallObjectDataset, collate_fn
 from losses import HungarianMatcher, SetCriterion, box_cxcywh_to_xyxy
@@ -228,13 +231,37 @@ def evaluate(
     }
 
 
+def setup_distributed() -> Tuple[bool, int, int, int]:
+    """Initializes DDP when launched with `torchrun`; falls back to single GPU/CPU otherwise."""
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend=backend)
+        return True, rank, local_rank, world_size
+    return False, 0, 0, 1
+
+
 def main() -> None:
     args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = bool(args.amp and device.type == "cuda")
-    os.makedirs(args.output_dir, exist_ok=True)
+    is_distributed, rank, local_rank, world_size = setup_distributed()
+    is_main = (rank == 0)
 
-    print(f"[SharpDEIM] Device: {device} | Variant: {args.variant} | AMP: {use_amp}")
+    if torch.cuda.is_available():
+        device = torch.device(f"cuda:{local_rank}" if is_distributed else "cuda")
+    else:
+        device = torch.device("cpu")
+
+    use_amp = bool(args.amp and device.type == "cuda")
+    if is_main:
+        os.makedirs(args.output_dir, exist_ok=True)
+        print(
+            f"[SharpDEIM] Device: {device} | DDP: {is_distributed} (world_size={world_size}) | "
+            f"Variant: {args.variant} | AMP: {use_amp}"
+        )
 
     # 1. Datasets
     if args.synthetic:
@@ -260,10 +287,16 @@ def main() -> None:
         num_classes = len(train_ds.class_names) or args.num_classes
         class_names = train_ds.class_names
 
+    train_sampler = (
+        DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True)
+        if is_distributed
+        else None
+    )
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         num_workers=args.num_workers if device.type == "cuda" else 0,
         pin_memory=(device.type == "cuda"),
         collate_fn=collate_fn,
@@ -279,7 +312,7 @@ def main() -> None:
     )
 
     # 2. Model & Criterion
-    model = build_sharpdeim(
+    raw_model = build_sharpdeim(
         variant=args.variant,
         num_classes=num_classes,
         pretrained_vit=args.pretrained_vit,
@@ -289,12 +322,23 @@ def main() -> None:
         num_queries=args.num_queries,
     ).to(device)
 
-    total_params = sum(p.numel() for p in model.parameters()) / 1e6
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
-    print(
-        f"[SharpDEIM] Params: {total_params:.2f}M total | {trainable_params:.2f}M trainable | "
-        f"using_timm={model.using_timm} ({model.vit_model_name})"
-    )
+    if is_main:
+        total_params = sum(p.numel() for p in raw_model.parameters()) / 1e6
+        trainable_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad) / 1e6
+        print(
+            f"[SharpDEIM] Params: {total_params:.2f}M total | {trainable_params:.2f}M trainable | "
+            f"using_timm={raw_model.using_timm} ({raw_model.vit_model_name})"
+        )
+
+    if is_distributed:
+        model: nn.Module = DDP(
+            raw_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            output_device=local_rank if device.type == "cuda" else None,
+            find_unused_parameters=True,
+        )
+    else:
+        model = raw_model
 
     matcher = HungarianMatcher(
         cost_class=2.0,
@@ -316,7 +360,7 @@ def main() -> None:
         nwd_constant=args.nwd_const,
     ).to(device)
 
-    optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = build_optimizer(raw_model, lr=args.lr, weight_decay=args.weight_decay)
 
     def lr_lambda(epoch: int) -> float:
         if epoch < args.warmup_epochs:
@@ -326,7 +370,7 @@ def main() -> None:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    ema = ModelEMA(model) if args.ema else None
+    ema = ModelEMA(raw_model) if (args.ema and is_main) else None
 
     start_epoch = 0
     best_val_loss = float("inf")
@@ -334,7 +378,7 @@ def main() -> None:
 
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
+        raw_model.load_state_dict(ckpt["model"])
         if ema is not None and ckpt.get("ema") is not None:
             ema.ema.load_state_dict(ckpt["ema"])
         if "optimizer" in ckpt:
@@ -344,15 +388,20 @@ def main() -> None:
         start_epoch = ckpt.get("epoch", 0) + 1
         best_val_loss = ckpt.get("best_val_loss", float("inf"))
         best_ap50 = ckpt.get("best_ap50", -1.0)
-        print(f"[SharpDEIM] Resumed from {args.resume} at epoch {start_epoch}")
+        if is_main:
+            print(f"[SharpDEIM] Resumed from {args.resume} at epoch {start_epoch}")
 
     # 3. Training Loop
     for epoch in range(start_epoch, args.epochs):
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
+
         # DEIMv2 No-Aug final stage: turn off mosaic in the last `no_aug_epochs`
         if hasattr(train_ds, "mosaic_prob") and args.no_aug_epochs > 0:
             if epoch >= args.epochs - args.no_aug_epochs and train_ds.mosaic_prob > 0.0:
                 train_ds.mosaic_prob = 0.0
-                print(f"[SharpDEIM] Entering No-Aug fine-tuning stage at epoch {epoch + 1} (mosaic=0.0)")
+                if is_main:
+                    print(f"[SharpDEIM] Entering No-Aug fine-tuning stage at epoch {epoch + 1} (mosaic=0.0)")
 
         model.train()
         epoch_loss = 0.0
@@ -377,12 +426,12 @@ def main() -> None:
             scaler.update()
 
             if ema is not None:
-                ema.update(model)
+                ema.update(raw_model)
 
             epoch_loss += float(loss.item())
             steps += 1
 
-            if step % args.log_interval == 0 or step == 1:
+            if is_main and (step % args.log_interval == 0 or step == 1):
                 dn_str = f", DN: {loss_logs['loss_dn']:.3f}" if "loss_dn" in loss_logs else ""
                 print(
                     f"Epoch [{epoch + 1}/{args.epochs}] Step [{step}/{len(train_loader)}] "
@@ -396,45 +445,56 @@ def main() -> None:
 
         scheduler.step()
         train_loss = epoch_loss / max(steps, 1)
-        eval_model = ema.ema if ema is not None else model
-        metrics = evaluate(
-            eval_model, criterion, val_loader, device, use_amp, args.img_size, max_steps=args.max_steps
-        )
-        dt = time.time() - t0
-        print(
-            f"==> Epoch {epoch + 1} done in {dt:.1f}s | Train Loss: {train_loss:.4f} | "
-            f"Val Loss: {metrics['val_loss']:.4f} | AP50: {metrics['ap50']*100:.2f}% | "
-            f"AP50_S: {metrics['ap50_s']*100:.2f}%"
-        )
 
-        is_best = (metrics["ap50"] > best_ap50) or (
-            metrics["ap50"] == best_ap50 and metrics["val_loss"] < best_val_loss
-        )
-        best_val_loss = min(best_val_loss, metrics["val_loss"])
-        best_ap50 = max(best_ap50, metrics["ap50"])
+        if is_distributed:
+            dist.barrier()
 
-        ckpt_data: Dict[str, object] = {
-            "epoch": epoch,
-            "variant": args.variant,
-            "num_classes": num_classes,
-            "class_names": class_names,
-            "img_size": args.img_size,
-            "num_queries": model.num_queries,
-            "using_timm": model.using_timm,
-            "vit_model_name": model.vit_model_name,
-            "model": model.state_dict(),
-            "ema": ema.ema.state_dict() if ema is not None else None,
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "best_val_loss": best_val_loss,
-            "best_ap50": best_ap50,
-        }
-        torch.save(ckpt_data, os.path.join(args.output_dir, "sharpdeim_last.pth"))
-        if is_best:
-            torch.save(ckpt_data, os.path.join(args.output_dir, "sharpdeim_best.pth"))
-            print(
-                f"    Saved new best checkpoint (AP50={best_ap50*100:.2f}%, val_loss={best_val_loss:.4f})"
+        if is_main:
+            eval_model = ema.ema if ema is not None else raw_model
+            metrics = evaluate(
+                eval_model, criterion, val_loader, device, use_amp, args.img_size, max_steps=args.max_steps
             )
+            dt = time.time() - t0
+            print(
+                f"==> Epoch {epoch + 1} done in {dt:.1f}s | Train Loss: {train_loss:.4f} | "
+                f"Val Loss: {metrics['val_loss']:.4f} | AP50: {metrics['ap50']*100:.2f}% | "
+                f"AP50_S: {metrics['ap50_s']*100:.2f}%"
+            )
+
+            is_best = (metrics["ap50"] > best_ap50) or (
+                metrics["ap50"] == best_ap50 and metrics["val_loss"] < best_val_loss
+            )
+            best_val_loss = min(best_val_loss, metrics["val_loss"])
+            best_ap50 = max(best_ap50, metrics["ap50"])
+
+            ckpt_data: Dict[str, object] = {
+                "epoch": epoch,
+                "variant": args.variant,
+                "num_classes": num_classes,
+                "class_names": class_names,
+                "img_size": args.img_size,
+                "num_queries": raw_model.num_queries,
+                "using_timm": raw_model.using_timm,
+                "vit_model_name": raw_model.vit_model_name,
+                "model": raw_model.state_dict(),
+                "ema": ema.ema.state_dict() if ema is not None else None,
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "best_val_loss": best_val_loss,
+                "best_ap50": best_ap50,
+            }
+            torch.save(ckpt_data, os.path.join(args.output_dir, "sharpdeim_last.pth"))
+            if is_best:
+                torch.save(ckpt_data, os.path.join(args.output_dir, "sharpdeim_best.pth"))
+                print(
+                    f"    Saved new best checkpoint (AP50={best_ap50*100:.2f}%, val_loss={best_val_loss:.4f})"
+                )
+
+        if is_distributed:
+            dist.barrier()
+
+    if is_distributed:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
