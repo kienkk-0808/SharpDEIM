@@ -129,11 +129,11 @@ class HungarianMatcher(nn.Module):
         self, outputs: Dict[str, torch.Tensor], targets: List[Dict[str, torch.Tensor]]
     ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         bs, num_queries = outputs["pred_logits"].shape[:2]
-        out_prob = outputs["pred_logits"].flatten(0, 1).sigmoid()
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)
+        out_prob = outputs["pred_logits"].float().flatten(0, 1).sigmoid()
+        out_bbox = outputs["pred_boxes"].float().flatten(0, 1)
 
         tgt_ids = torch.cat([t["labels"] for t in targets])
-        tgt_bbox = torch.cat([t["boxes"] for t in targets])
+        tgt_bbox = torch.cat([t["boxes"].float() for t in targets])
 
         if tgt_ids.numel() == 0:
             return [
@@ -223,7 +223,7 @@ class SetCriterion(nn.Module):
         indices: List[Tuple[torch.Tensor, torch.Tensor]],
         num_boxes: float,
     ) -> Dict[str, torch.Tensor]:
-        src_logits = outputs["pred_logits"]
+        src_logits = outputs["pred_logits"].float()
         idx = self._get_src_permutation_idx(indices)
 
         target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)])
@@ -231,8 +231,8 @@ class SetCriterion(nn.Module):
         pos_mask = torch.zeros_like(src_logits, dtype=torch.bool)
 
         if idx[0].numel() > 0:
-            src_boxes = outputs["pred_boxes"][idx]
-            tgt_boxes = torch.cat([t["boxes"][J] for t, (_, J) in zip(targets, indices)])
+            src_boxes = outputs["pred_boxes"][idx].float()
+            tgt_boxes = torch.cat([t["boxes"][J].float() for t, (_, J) in zip(targets, indices)])
             iou, _ = box_iou_matrix(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(tgt_boxes))
             iou_diag = torch.diag(iou).detach().clamp(min=0.0, max=1.0)
             nwd_diag = normalized_wasserstein_distance(
@@ -240,7 +240,7 @@ class SetCriterion(nn.Module):
             ).detach().clamp(min=0.0, max=1.0)
 
             # Blend IoU & NWD quality so tiny objects with IoU=0 still get positive supervision
-            quality = (0.5 * iou_diag + 0.5 * nwd_diag).clamp(min=0.05, max=1.0)
+            quality = (0.5 * iou_diag + 0.5 * nwd_diag).clamp(min=0.05, max=1.0).to(target_scores.dtype)
             target_scores[idx[0], idx[1], target_classes_o] = quality
             pos_mask[idx[0], idx[1], target_classes_o] = True
 
@@ -265,8 +265,8 @@ class SetCriterion(nn.Module):
             zero = outputs["pred_boxes"].sum() * 0.0
             return {"loss_bbox": zero, "loss_giou": zero, "loss_nwd": zero}
 
-        src_boxes = outputs["pred_boxes"][idx]
-        target_boxes = torch.cat([t["boxes"][J] for t, (_, J) in zip(targets, indices)], dim=0)
+        src_boxes = outputs["pred_boxes"][idx].float()
+        target_boxes = torch.cat([t["boxes"][J].float() for t, (_, J) in zip(targets, indices)], dim=0)
 
         loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction="none").sum() / max(num_boxes, 1.0)
 
